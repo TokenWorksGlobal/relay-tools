@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Translate subtitles with any OpenAI-compatible API</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#111}label{display:block}.btn{display:inline-block;background:#111;color:#fff;border:0;border-radius:6px;padding:.55rem 1rem;font-weight:600;text-decoration:none;cursor:pointer}.note{color:#555;font-size:.9rem}</style>
+</head><body>
+<h1>Translate subtitles with any OpenAI-compatible API</h1>
+<p>Pick an .srt or .vtt file and a language. The page splits it into batches, sends the text to the endpoint you choose and gives you the translated file. Free to use; you pay only your API provider.</p>
+<p><strong>It runs in your browser. The subtitle text and your key go only to the address in the first box. Timestamps and the file itself never leave this page.</strong></p>
+<form id="c" autocomplete="off">
+<label for="f">Subtitle file (.srt or .vtt)</label><input id="f" type="file" accept=".srt,.vtt,text/plain,text/vtt" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" required>
+<label for="l">Translate into</label><select id="l" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace"><option value="Simplified Chinese">Simplified Chinese</option><option value="Traditional Chinese">Traditional Chinese</option><option value="English" selected>English</option><option value="Japanese">Japanese</option><option value="Korean">Korean</option><option value="Spanish">Spanish</option><option value="French">French</option><option value="German">German</option><option value="Portuguese">Portuguese</option><option value="Russian">Russian</option><option value="Vietnamese">Vietnamese</option><option value="Indonesian">Indonesian</option><option value="Arabic">Arabic</option></select>
+<label for="b">Base URL</label><input id="b" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" value="https://tokenworks.dev/v1" required spellcheck="false">
+<label for="k">API key</label><input id="k" type="password" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" placeholder="sk-..." required autocomplete="off">
+<label for="m">Model</label><input id="m" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" value="gpt-6.3-astra" required spellcheck="false">
+<p><label><input id="d" type="checkbox"> Keep the original line under each translation</label></p>
+<button class="btn" type="submit">Translate</button>
+</form>
+<div id="r" role="status" aria-live="polite"></div>
+<p class="note">The endpoint defaults to TokenWorks, where a new account gets $0.50 of credit: <a href="https://tokenworks.dev/register">sign up</a>. In our own test, 40 lines cost about $0.002 at our prices, so a feature film is a few cents. Any other OpenAI-compatible provider works too.</p>
+<h2>Limits</h2>
+<p>Only .srt and .vtt files. Lines are translated in batches of 80 without the video, so names and tone can vary between batches. Check the result before publishing it. If a line comes back missing twice, the original text is kept.</p>
+<script>
+(function(){
+function normaliseBase(input) {
+  let url = String(input || '').trim();
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:') throw new Error('https');
+  let path = parsed.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|models|responses)$/, '');
+  if (!/\/v\d+$/.test(path)) path += '/v1';
+  return parsed.origin + path;
+}
+function parseSrt(text) {
+  const cues = [];
+  const blocks = String(text).replace(/^﻿/, '').replace(/\r\n?/g, '\n').split(/\n{2,}/);
+  for (const block of blocks) {
+    const lines = block.split('\n').filter((line) => line.trim() !== '');
+    const at = lines.findIndex((line) => /(\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3}/.test(line));
+    if (at === -1 || at > 1) continue;
+    const body = lines.slice(at + 1).join('\n');
+    if (body) cues.push({ time: lines[at].trim(), text: body });
+  }
+  return cues;
+}
+function buildSrt(cues, bilingual, vtt) {
+  return (vtt ? 'WEBVTT\n\n' : '') + cues
+    .map((cue, i) => `${i + 1}\n${cue.time}\n${cue.translated == null ? cue.text : bilingual ? `${cue.translated}\n${cue.text}` : cue.translated}\n`)
+    .join('\n');
+}
+async function translateCues({ cues, base, key, model, target, fetchFn, onProgress, batchSize = 80 }) {
+  const usage = { prompt: 0, completion: 0, missed: 0 };
+  const ask = async (batch, offset) => {
+    const payload = {};
+    batch.forEach((cue, i) => { payload[String(offset + i + 1)] = cue.text; });
+    const response = await fetchFn(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: `You translate subtitle lines into ${target}. The user sends a JSON object of numbered lines. Reply with only a JSON object that has exactly the same keys, each value being the natural, concise translation of that line. Keep line breaks inside a value. Translate nothing else and add no comments.` },
+          { role: 'user', content: JSON.stringify(payload) },
+        ],
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(String(data?.error?.message || data?.message || `HTTP ${response.status}`).slice(0, 200));
+      error.status = response.status;
+      throw error;
+    }
+    usage.prompt += Number(data?.usage?.prompt_tokens) || 0;
+    usage.completion += Number(data?.usage?.completion_tokens) || 0;
+    const content = String(data?.choices?.[0]?.message?.content || '');
+    let parsed = {};
+    try { parsed = JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1)); } catch (error) { parsed = {}; }
+    let got = 0;
+    batch.forEach((cue, i) => {
+      const value = parsed?.[String(offset + i + 1)];
+      if (typeof value === 'string' && value.trim()) { cue.translated = value.trim(); got += 1; }
+    });
+    return got;
+  };
+  for (let start = 0; start < cues.length; start += batchSize) {
+    const batch = cues.slice(start, start + batchSize);
+    onProgress(start, cues.length, usage);
+    let got = await ask(batch, start);
+    if (got < batch.length) {
+      // One retry for the lines that came back missing, sent on their own.
+      const left = batch.map((cue, i) => ({ cue, n: start + i })).filter((item) => item.cue.translated == null);
+      for (const item of left.slice(0, 40)) got += await ask([item.cue], item.n);
+    }
+    usage.missed += batch.length - got;
+  }
+  onProgress(cues.length, cues.length, usage);
+  return usage;
+}
+var t={"bad":"Choose a subtitle file and enter an https address, a key and a model name.","empty":"No subtitle lines were found in that file. Is it an .srt or .vtt file?","step":"Translating: {a} of {b} lines...","cors":"Could not read a reply. The address may be wrong, or the provider may block browser requests.","err":"The provider returned an error: ","partial":"Stopped after {a} of {b} lines. You can download what was finished.","done":"Done: {a} lines translated.","missed":"{a} lines could not be translated and keep their original text.","used":"Tokens billed: {a} input, {b} output.","save":"Download translated file"};
+var form=document.getElementById('c'),out=document.getElementById('r'),el=function(id){return document.getElementById(id);};
+var fill=function(s,a,b){return s.replace('{a}',a).replace('{b}',b);};
+var say=function(lines){out.textContent='';lines.forEach(function(line){var p=document.createElement('p');p.textContent=line;out.appendChild(p);});};
+var offer=function(cues,name){var a=document.createElement('a');a.className='btn';a.textContent=t.save;a.download=name;
+  a.href=URL.createObjectURL(new Blob([buildSrt(cues,el('d').checked,/.vtt$/i.test(name))],{type:'text/plain;charset=utf-8'}));out.appendChild(a);};
+form.onsubmit=async function(e){
+  e.preventDefault();
+  var button=form.querySelector('button'),file=el('f').files[0],base,key=el('k').value.trim(),model=el('m').value.trim();
+  try{base=normaliseBase(el('b').value);if(!file||!key||!model)throw new Error('empty');}catch(err){say([t.bad]);return;}
+  var cues=parseSrt(await file.text());
+  if(!cues.length){say([t.empty]);return;}
+  var ext=/\.vtt$/i.test(file.name)?'.vtt':'.srt';var name=file.name.replace(/\.(srt|vtt)$/i,'')+'.translated'+ext;
+  button.disabled=true;
+  try{
+    var usage=await translateCues({cues:cues,base:base,key:key,model:model,target:el('l').value,
+      fetchFn:function(u,o){return fetch(u,Object.assign({credentials:'omit',referrerPolicy:'no-referrer'},o));},
+      onProgress:function(a,b){say([fill(t.step,a,b)]);}});
+    var lines=[fill(t.done,cues.length-usage.missed)];
+    if(usage.missed)lines.push(fill(t.missed,usage.missed));
+    lines.push(fill(t.used,usage.prompt,usage.completion));
+    say(lines);offer(cues,name);
+  }catch(err){
+    var done=cues.filter(function(c){return c.translated!=null;}).length;
+    var lines=[err.status?t.err+err.message:t.cors];
+    if(done)lines.push(fill(t.partial,done,cues.length));
+    say(lines);if(done)offer(cues,name);
+  }
+  button.disabled=false;
+};
+})();
+</script>
+</body></html>

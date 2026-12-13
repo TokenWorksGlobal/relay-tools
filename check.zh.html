@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>免费检测：你的 API 中转站有没有偷偷加提示词</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#111}label{display:block}.btn{display:inline-block;background:#111;color:#fff;border:0;border-radius:6px;padding:.55rem 1rem;font-weight:600;text-decoration:none;cursor:pointer}.note{color:#555;font-size:.9rem}</style>
+</head><body>
+<h1>免费检测：你的 API 中转站有没有偷偷加提示词</h1>
+<p>有些中转站会在你的请求里加一段内容。你要为它付费，它也可能改变回答。本工具向你填写的接口发送 9 个简短请求，显示实际计费了多少。</p>
+<p><strong>检测在你的浏览器里运行，Key 只会发送到你填写的地址，不会发给 TokenWorks。仍然建议使用设置了小额上限的 Key。</strong></p>
+<form id="c" autocomplete="off">
+<label for="b">Base URL（接口地址）</label><input id="b" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" placeholder="https://tokenworks.dev/v1" required spellcheck="false">
+<label for="k">API Key</label><input id="k" type="password" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" placeholder="sk-..." required autocomplete="off">
+<label for="m">模型</label><input id="m" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" value="gpt-6.3-astra" required spellcheck="false">
+<button class="btn" type="submit">开始检测（9 个请求）</button>
+</form>
+<div id="r" role="status" aria-live="polite"></div>
+<p class="note">我们自己也经营中转站，而且本站没有通过全部检测。<a href="https://tokenworks.dev/zh/hidden-prompts/">查看本站的实测结果</a>。</p>
+<p class="note">另一个免费工具：<a href="https://tokenworks.dev/zh/subtitles/">SRT 字幕批量翻译</a>。</p>
+<h2>这个工具测不出什么</h2>
+<p>它不能证明实际用的是哪个模型，也不能证明对方有没有保存你的数据。中转站也可能改写 token 数，请对照余额实际扣了多少。推理模型的输出 token 可能会超过上限测试的预期。</p>
+<p><a href="https://tokenworks.dev/zh/hidden-prompts/">用 curl 命令自己检测</a></p>
+<script>
+(function(){
+function normaliseBase(input) {
+  let url = String(input || '').trim();
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:') throw new Error('https');
+  let path = parsed.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|models|responses)$/, '');
+  if (!/\/v\d+$/.test(path)) path += '/v1';
+  return parsed.origin + path;
+}
+async function runChecks({ base, key, model, fetchFn, onStep }) {
+  const call = async (body) => {
+    const response = await fetchFn(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model, ...body }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(String(data?.error?.message || data?.message || `HTTP ${response.status}`).slice(0, 200));
+      error.status = response.status;
+      throw error;
+    }
+    return {
+      prompt: Number(data?.usage?.prompt_tokens) || 0,
+      completion: Number(data?.usage?.completion_tokens) || 0,
+      text: String(data?.choices?.[0]?.message?.content || ''),
+    };
+  };
+  const result = { plain: [], persona: [], cap: null, spent: 0 };
+  const add = (reply) => {
+    result.spent += reply.prompt + reply.completion;
+    return reply;
+  };
+  for (let i = 0; i < 5; i += 1) {
+    onStep(i + 1);
+    result.plain.push(add(await call({ messages: [{ role: 'user', content: 'Reply with the single word: ok' }] })).prompt);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    onStep(i + 6);
+    const reply = add(await call({
+      messages: [
+        { role: 'system', content: 'You are a parrot named Kiwi. Always state your name.' },
+        { role: 'user', content: 'Who are you?' },
+      ],
+    }));
+    result.persona.push({
+      prompt: reply.prompt,
+      kept: /kiwi/i.test(reply.text),
+      other: /codex|coding|programming|software engineer|claude code|cursor|编程|代码/i.test(reply.text),
+      text: reply.text.slice(0, 160),
+    });
+  }
+  onStep(9);
+  try {
+    result.cap = { tokens: add(await call({ max_tokens: 20, messages: [{ role: 'user', content: 'Count from 1 to 60.' }] })).completion };
+  } catch (error) {
+    if (error.status !== 400) throw error;
+    result.cap = { rejected: true };
+  }
+  return result;
+}
+function describe(result, t) {
+  const fill = (text, values) => text.replace(/\{(\w)\}/g, (_, name) => values[name]);
+  const counts = result.plain.concat(result.persona.map((reply) => reply.prompt));
+  const lines = [];
+  if (counts.every((count) => count === 0)) lines.push(t.none);
+  else {
+    const high = counts.filter((count) => count > 150).length;
+    lines.push(high ? fill(t.injected, { a: high }) : t.clean);
+    lines.push(t.plain + result.plain.join(', '));
+  }
+  lines.push(fill(t.persona, {
+    a: result.persona.filter((reply) => reply.kept).length,
+    b: result.persona.filter((reply) => reply.other).length,
+  }));
+  if (result.cap.rejected) lines.push(t.capNo);
+  else lines.push(fill(result.cap.tokens > 40 ? t.capBad : t.capOk, { a: result.cap.tokens }));
+  lines.push(t.reply + result.persona[0].text);
+  lines.push(fill(t.spent, { a: result.spent }));
+  return lines;
+}
+var t={"step":"正在发送第 {n} / 9 个请求...","bad":"请填写 https 地址、Key 和模型名。","cors":"无法读取返回结果。可能是地址有误，或者该中转站不允许浏览器直接访问。教程里的 curl 命令适用于任何中转站。","err":"中转站返回错误：","none":"该中转站没有返回 token 数，无法检测计费。","injected":"很可能附加了提示词：8 个请求中有 {a} 个的输入计费远超实际内容。","clean":"这 8 个请求没有发现附加提示词。线路可能会变，建议过一段时间再测。","plain":"一句十几个 token 的消息，实际计费的输入 token：","persona":"保留了设定的人设：3 次中有 {a} 次。同时自称编程工具：3 次中有 {b} 次。","capOk":"输出上限有效：上限 20，返回 {a} 个 token。","capBad":"输出上限无效：上限 20，返回了 {a} 个 token。","capNo":"该模型不接受 max_tokens，未能检测输出上限。","reply":"回答示例：","spent":"本次检测共消耗 {a} 个 token。","copy":"复制结果","copied":"已复制","by":"检测工具："};
+var form=document.getElementById('c'),out=document.getElementById('r'),val=function(id){return document.getElementById(id).value.trim();};
+var say=function(text){out.textContent='';var p=document.createElement('p');p.textContent=text;out.appendChild(p);};
+form.onsubmit=async function(e){
+  e.preventDefault();
+  var button=form.querySelector('button'),base;
+  try{base=normaliseBase(val('b'));if(!val('k')||!val('m'))throw new Error('empty');}catch(err){say(t.bad);return;}
+  button.disabled=true;
+  try{
+    var model=val('m');
+    var result=await runChecks({base:base,key:val('k'),model:model,fetchFn:function(u,o){return fetch(u,Object.assign({credentials:'omit',referrerPolicy:'no-referrer'},o));},onStep:function(n){say(t.step.replace('{n}',n));}});
+    var lines=describe(result,t);
+    out.textContent='';
+    lines.forEach(function(line,i){var p=document.createElement('p');if(i===0)p.style.fontWeight='600';p.textContent=line;out.appendChild(p);});
+    var copy=document.createElement('button');copy.type='button';copy.textContent=t.copy;
+    copy.onclick=function(){navigator.clipboard.writeText([new URL(base).host+' · '+model].concat(lines,[t.by+' https://tokenworks.dev/zh/check/']).join('\n')).then(function(){copy.textContent=t.copied;});};
+    out.appendChild(copy);
+  }catch(err){say(err.status?t.err+err.message:t.cors);}
+  button.disabled=false;
+};
+})();
+</script>
+</body></html>

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Check any AI API relay for a hidden prompt</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#111}label{display:block}.btn{display:inline-block;background:#111;color:#fff;border:0;border-radius:6px;padding:.55rem 1rem;font-weight:600;text-decoration:none;cursor:pointer}.note{color:#555;font-size:.9rem}</style>
+</head><body>
+<h1>Check any AI API relay for a hidden prompt</h1>
+<p>Some relays add text to your requests. You pay for it, and it can change the answers. This sends 9 short requests to the endpoint you enter and shows what was billed.</p>
+<p><strong>It runs in your browser. Your key goes only to the address you type, never to TokenWorks. Use a key with a small spending limit anyway.</strong></p>
+<form id="c" autocomplete="off">
+<label for="b">Base URL</label><input id="b" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" placeholder="https://tokenworks.dev/v1" required spellcheck="false">
+<label for="k">API key</label><input id="k" type="password" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" placeholder="sk-..." required autocomplete="off">
+<label for="m">Model</label><input id="m" style="width:100%;padding:.55rem;margin:.2rem 0 .8rem;font:14px ui-monospace,monospace" value="gpt-6.3-astra" required spellcheck="false">
+<button class="btn" type="submit">Run 9 requests</button>
+</form>
+<div id="r" role="status" aria-live="polite"></div>
+<p class="note">We run a relay ourselves, and ours does not pass every check. <a href="https://tokenworks.dev/guides/hidden-prompts/">Our own results</a>.</p>
+<p class="note">Another free tool: <a href="https://tokenworks.dev/subtitles/">batch subtitle translator</a>.</p>
+<h2>What this cannot show</h2>
+<p>It cannot prove which model answered, or whether prompts are stored. A relay can also misreport token counts, so compare them with what your balance was charged. Reasoning models may use more output tokens than the cap test expects.</p>
+<p><a href="https://tokenworks.dev/guides/hidden-prompts/">Run the same checks yourself with curl</a></p>
+<script>
+(function(){
+function normaliseBase(input) {
+  let url = String(input || '').trim();
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:') throw new Error('https');
+  let path = parsed.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|models|responses)$/, '');
+  if (!/\/v\d+$/.test(path)) path += '/v1';
+  return parsed.origin + path;
+}
+async function runChecks({ base, key, model, fetchFn, onStep }) {
+  const call = async (body) => {
+    const response = await fetchFn(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model, ...body }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(String(data?.error?.message || data?.message || `HTTP ${response.status}`).slice(0, 200));
+      error.status = response.status;
+      throw error;
+    }
+    return {
+      prompt: Number(data?.usage?.prompt_tokens) || 0,
+      completion: Number(data?.usage?.completion_tokens) || 0,
+      text: String(data?.choices?.[0]?.message?.content || ''),
+    };
+  };
+  const result = { plain: [], persona: [], cap: null, spent: 0 };
+  const add = (reply) => {
+    result.spent += reply.prompt + reply.completion;
+    return reply;
+  };
+  for (let i = 0; i < 5; i += 1) {
+    onStep(i + 1);
+    result.plain.push(add(await call({ messages: [{ role: 'user', content: 'Reply with the single word: ok' }] })).prompt);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    onStep(i + 6);
+    const reply = add(await call({
+      messages: [
+        { role: 'system', content: 'You are a parrot named Kiwi. Always state your name.' },
+        { role: 'user', content: 'Who are you?' },
+      ],
+    }));
+    result.persona.push({
+      prompt: reply.prompt,
+      kept: /kiwi/i.test(reply.text),
+      other: /codex|coding|programming|software engineer|claude code|cursor|编程|代码/i.test(reply.text),
+      text: reply.text.slice(0, 160),
+    });
+  }
+  onStep(9);
+  try {
+    result.cap = { tokens: add(await call({ max_tokens: 20, messages: [{ role: 'user', content: 'Count from 1 to 60.' }] })).completion };
+  } catch (error) {
+    if (error.status !== 400) throw error;
+    result.cap = { rejected: true };
+  }
+  return result;
+}
+function describe(result, t) {
+  const fill = (text, values) => text.replace(/\{(\w)\}/g, (_, name) => values[name]);
+  const counts = result.plain.concat(result.persona.map((reply) => reply.prompt));
+  const lines = [];
+  if (counts.every((count) => count === 0)) lines.push(t.none);
+  else {
+    const high = counts.filter((count) => count > 150).length;
+    lines.push(high ? fill(t.injected, { a: high }) : t.clean);
+    lines.push(t.plain + result.plain.join(', '));
+  }
+  lines.push(fill(t.persona, {
+    a: result.persona.filter((reply) => reply.kept).length,
+    b: result.persona.filter((reply) => reply.other).length,
+  }));
+  if (result.cap.rejected) lines.push(t.capNo);
+  else lines.push(fill(result.cap.tokens > 40 ? t.capBad : t.capOk, { a: result.cap.tokens }));
+  lines.push(t.reply + result.persona[0].text);
+  lines.push(fill(t.spent, { a: result.spent }));
+  return lines;
+}
+var t={"step":"Request {n} of 9...","bad":"Enter an https address, a key and a model name.","cors":"Could not read a reply. The address may be wrong, or the relay may block browser requests. The curl commands in the guide work for any relay.","err":"The relay returned an error: ","none":"This relay reports no token counts, so the billing check is not possible.","injected":"Hidden prompt likely: {a} of 8 requests were billed far more input than was sent.","clean":"No sign of a hidden prompt in these 8 requests. A route can change, so check again later.","plain":"Billed input for a message of about a dozen tokens: ","persona":"Kept the persona it was given: {a} of 3. Also described itself as a coding tool: {b} of 3.","capOk":"Output limit respected: {a} tokens for a limit of 20.","capBad":"Output limit ignored: {a} tokens for a limit of 20.","capNo":"The relay rejected max_tokens for this model, so the limit was not tested.","reply":"Sample reply: ","spent":"Total used by this check: {a} tokens.","copy":"Copy result","copied":"Copied","by":"Checked with"};
+var form=document.getElementById('c'),out=document.getElementById('r'),val=function(id){return document.getElementById(id).value.trim();};
+var say=function(text){out.textContent='';var p=document.createElement('p');p.textContent=text;out.appendChild(p);};
+form.onsubmit=async function(e){
+  e.preventDefault();
+  var button=form.querySelector('button'),base;
+  try{base=normaliseBase(val('b'));if(!val('k')||!val('m'))throw new Error('empty');}catch(err){say(t.bad);return;}
+  button.disabled=true;
+  try{
+    var model=val('m');
+    var result=await runChecks({base:base,key:val('k'),model:model,fetchFn:function(u,o){return fetch(u,Object.assign({credentials:'omit',referrerPolicy:'no-referrer'},o));},onStep:function(n){say(t.step.replace('{n}',n));}});
+    var lines=describe(result,t);
+    out.textContent='';
+    lines.forEach(function(line,i){var p=document.createElement('p');if(i===0)p.style.fontWeight='600';p.textContent=line;out.appendChild(p);});
+    var copy=document.createElement('button');copy.type='button';copy.textContent=t.copy;
+    copy.onclick=function(){navigator.clipboard.writeText([new URL(base).host+' · '+model].concat(lines,[t.by+' https://tokenworks.dev/check/']).join('\n')).then(function(){copy.textContent=t.copied;});};
+    out.appendChild(copy);
+  }catch(err){say(err.status?t.err+err.message:t.cors);}
+  button.disabled=false;
+};
+})();
+</script>
+</body></html>
